@@ -1510,10 +1510,9 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
 
     ~LazyNumaReplicatedSystemWide() override = default;
 
-    const T& operator[](NumaReplicatedAccessToken token) const {
-        assert(token.get_numa_index() < instances.size());
-        ensure_present(token.get_numa_index());
-        return *(instances[token.get_numa_index()]);
+    const T& operator[](NumaReplicatedAccessToken) const {
+        // Deliberately use the single network allocated on the first NUMA node.
+        return *(instances[0]);
     }
 
     const T& operator*() const { return *(instances[0]); }
@@ -1550,7 +1549,6 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
 
    private:
     mutable std::vector<SystemWideSharedConstant<T>> instances;
-    mutable std::mutex                               mutex;
 
     usize get_discriminator(NumaIndex idx) const {
         const NumaConfig& cfg     = get_numa_config();
@@ -1562,49 +1560,14 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
         return static_cast<usize>(hash_string(s));
     }
 
-    void ensure_present(NumaIndex idx) const {
-        assert(idx < instances.size());
-
-        if (instances[idx] != nullptr)
-            return;
-
-        assert(idx != 0);
-
-        std::unique_lock<std::mutex> lock(mutex);
-        // Check again for races.
-        if (instances[idx] != nullptr)
-            return;
-
-        const NumaConfig& cfg = get_numa_config();
-        cfg.execute_on_numa_node(idx, [this, idx]() {
-            instances[idx] = SystemWideSharedConstant<T>(*instances[0], get_discriminator(idx));
-        });
-    }
-
     void prepare_replicate_from(LargePagePtr<T>&& source) {
         instances.clear();
 
         const NumaConfig& cfg = get_numa_config();
-        // We just need to make sure the first instance is there.
-        // Note that we cannot move here as we need to reallocate the data
-        // on the correct NUMA node.
-        // Even in the case of a single NUMA node we have to copy since it's shared memory.
-        if (cfg.requires_memory_replication())
-        {
-            assert(cfg.num_numa_nodes() > 0);
-
-            cfg.execute_on_numa_node(0, [this, &source]() {
-                instances.emplace_back(SystemWideSharedConstant<T>(*source, get_discriminator(0)));
-            });
-
-            // Prepare others for lazy init.
-            instances.resize(cfg.num_numa_nodes());
-        }
-        else
-        {
-            assert(cfg.num_numa_nodes() == 1);
+        // Allocate only on the first NUMA node, deliberately disabling network replication.
+        cfg.execute_on_numa_node(0, [this, &source]() {
             instances.emplace_back(SystemWideSharedConstant<T>(*source, get_discriminator(0)));
-        }
+        });
     }
 };
 
